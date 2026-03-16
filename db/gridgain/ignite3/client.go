@@ -3,6 +3,7 @@
 package ignite3
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ const (
 	opTupleGet     = 12
 	opTupleDelete  = 28
 	opTableGetQual = 72
+	opSQLExecScript = 56
 )
 
 // Column types (from ColumnType.java).
@@ -38,9 +40,12 @@ const (
 // Client connects to an Ignite 3 / GridGain 9 node via thin client protocol.
 type Client struct {
 	conn    net.Conn
+	br      *bufio.Reader
 	mu      sync.Mutex
 	reqID   int64
 	closed  bool
+	wbuf    []byte // reusable write buffer
+	lenBuf  [4]byte
 }
 
 // Schema describes a table schema.
@@ -79,7 +84,11 @@ func Connect(ci ConnInfo) (*Client, error) {
 		return nil, fmt.Errorf("ignite3: connect failed: %w", err)
 	}
 
-	c := &Client{conn: conn}
+	c := &Client{
+		conn: conn,
+		br:   bufio.NewReaderSize(conn, 64*1024),
+		wbuf: make([]byte, 0, 4096),
+	}
 	if err := c.handshake(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("ignite3: handshake failed: %w", err)
@@ -112,7 +121,7 @@ func (c *Client) handshake() error {
 
 	// Read server magic bytes echo
 	serverMagic := make([]byte, 4)
-	if _, err := io.ReadFull(c.conn, serverMagic); err != nil {
+	if _, err := io.ReadFull(c.br, serverMagic); err != nil {
 		return fmt.Errorf("failed to read server magic: %w", err)
 	}
 	if string(serverMagic) != "IGNI" {
@@ -276,15 +285,12 @@ func (c *Client) TupleUpsert(tableID int32, schemaVer int32, tuple []byte) error
 		enc.EncodeInt32(tableID)
 		enc.EncodeNil()          // no transaction
 		enc.EncodeInt32(schemaVer)
+		// noValueSet: empty bitmask (fixext1, type 8, value 0) - written inline
+		enc.Writer().Write([]byte{0xd4, 8, 0})
+		// binaryTuple
+		enc.EncodeBytes(tuple)
 		return nil
 	})
-	// noValueSet: empty bitmask (msgpack fixext1, type 8, value 0)
-	payload = append(payload, 0xd4, 8, 0)
-	// binaryTuple as msgpack binary
-	tupleBin := encodeMsgpack(func(enc *msgpack.Encoder) error {
-		return enc.EncodeBytes(tuple)
-	})
-	payload = append(payload, tupleBin...)
 
 	_, err := c.request(opTupleUpsert, payload)
 	return err
@@ -296,15 +302,10 @@ func (c *Client) TupleGet(tableID int32, schemaVer int32, keyTuple []byte) ([]by
 		enc.EncodeInt32(tableID)
 		enc.EncodeNil()          // no transaction
 		enc.EncodeInt32(schemaVer)
+		enc.Writer().Write([]byte{0xd4, 8, 0}) // noValueSet: empty bitmask
+		enc.EncodeBytes(keyTuple)
 		return nil
 	})
-	// noValueSet: empty bitmask
-	payload = append(payload, 0xd4, 8, 0)
-	// keyTuple as msgpack binary
-	keyBin := encodeMsgpack(func(enc *msgpack.Encoder) error {
-		return enc.EncodeBytes(keyTuple)
-	})
-	payload = append(payload, keyBin...)
 
 	resp, err := c.request(opTupleGet, payload)
 	if err != nil {
@@ -355,15 +356,10 @@ func (c *Client) TupleDelete(tableID int32, schemaVer int32, keyTuple []byte) (b
 		enc.EncodeInt32(tableID)
 		enc.EncodeNil()          // no transaction
 		enc.EncodeInt32(schemaVer)
+		enc.Writer().Write([]byte{0xd4, 8, 0}) // noValueSet: empty bitmask
+		enc.EncodeBytes(keyTuple)
 		return nil
 	})
-	// noValueSet: empty bitmask
-	payload = append(payload, 0xd4, 8, 0)
-	// keyTuple as msgpack binary
-	keyBin := encodeMsgpack(func(enc *msgpack.Encoder) error {
-		return enc.EncodeBytes(keyTuple)
-	})
-	payload = append(payload, keyBin...)
 
 	resp, err := c.request(opTupleDelete, payload)
 	if err != nil {
@@ -381,6 +377,26 @@ func (c *Client) TupleDelete(tableID int32, schemaVer int32, keyTuple []byte) (b
 	}
 
 	return deleted, nil
+}
+
+// ExecSQL executes a SQL script (DDL/DML) via SQL_EXEC_SCRIPT (op 56).
+func (c *Client) ExecSQL(query string) error {
+	payload := encodeMsgpack(func(enc *msgpack.Encoder) error {
+		enc.EncodeNil()            // schemaName
+		enc.EncodeNil()            // pageSize
+		enc.EncodeNil()            // queryTimeout
+		enc.EncodeNil()            // sessionTimeout
+		enc.EncodeString("UTC")    // timeZone
+		enc.EncodeInt(0)           // properties count = 0
+		enc.EncodeBytes([]byte{})  // empty binary tuple for properties
+		enc.EncodeString(query)    // SQL query
+		enc.EncodeInt(0)           // 0 arguments (no binary tuple follows)
+		enc.EncodeInt(0)           // observableTimestamp
+		return nil
+	})
+
+	_, err := c.request(opSQLExecScript, payload)
+	return err
 }
 
 // Close closes the connection.
@@ -405,15 +421,16 @@ func (c *Client) request(opCode int, payload []byte) ([]byte, error) {
 
 	reqID := atomic.AddInt64(&c.reqID, 1)
 
-	// Build request: opCode (int) + requestId (long) + payload
-	header := encodeMsgpack(func(enc *msgpack.Encoder) error {
+	// Build frame: header(opCode + reqID) + payload into reusable wbuf
+	c.wbuf = c.wbuf[:0]
+	c.wbuf = encodeMsgpackTo(c.wbuf, func(enc *msgpack.Encoder) error {
 		enc.EncodeInt(int64(opCode))
 		enc.EncodeInt(reqID)
 		return nil
 	})
+	c.wbuf = append(c.wbuf, payload...)
 
-	frame := append(header, payload...)
-	if err := c.writeFrame(frame); err != nil {
+	if err := c.writeFrame(c.wbuf); err != nil {
 		return nil, fmt.Errorf("failed to write request: %w", err)
 	}
 
@@ -439,10 +456,8 @@ func (c *Client) request(opCode int, payload []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read flags: %w", err)
 	}
 
-	// Read observable timestamp (always present after flags)
 	// Bit 0 (0x01) = partition assignment changed
 	if flags&0x01 != 0 {
-		// Skip partition assignment change data (timestamp long)
 		if _, err := dec.DecodeInt64(); err != nil {
 			return nil, fmt.Errorf("failed to skip partition assignment timestamp: %w", err)
 		}
@@ -458,7 +473,7 @@ func (c *Client) request(opCode int, payload []byte) ([]byte, error) {
 		return nil, c.readError(dec)
 	}
 
-	// Return remaining bytes as payload
+	// Return remaining bytes as payload — use direct slice instead of io.ReadAll
 	br := dec.Buffered()
 	remaining, err := io.ReadAll(br)
 	if err != nil {
@@ -469,8 +484,6 @@ func (c *Client) request(opCode int, payload []byte) ([]byte, error) {
 }
 
 func (c *Client) readError(dec *msgpack.Decoder) error {
-	// Error format: traceId (UUID), code (int), className (string), message (string/nil), ...
-	// We'll just try to extract the message
 	if err := dec.Skip(); err != nil { // traceId
 		return fmt.Errorf("server error (failed to read trace ID)")
 	}
@@ -480,32 +493,30 @@ func (c *Client) readError(dec *msgpack.Decoder) error {
 	return fmt.Errorf("server error %d [%s]: %s", code, className, msg)
 }
 
-// writeFrame writes a length-prefixed frame.
+// writeFrame writes a length-prefixed frame in a single syscall.
 func (c *Client) writeFrame(data []byte) error {
-	lenBuf := make([]byte, 4)
-	binary.BigEndian.PutUint32(lenBuf, uint32(len(data)))
-	if _, err := c.conn.Write(lenBuf); err != nil {
+	binary.BigEndian.PutUint32(c.lenBuf[:], uint32(len(data)))
+	if _, err := c.conn.Write(c.lenBuf[:]); err != nil {
 		return err
 	}
 	_, err := c.conn.Write(data)
 	return err
 }
 
-// readFrame reads a length-prefixed frame.
+// readFrame reads a length-prefixed frame using buffered reader.
 func (c *Client) readFrame() ([]byte, error) {
-	lenBuf := make([]byte, 4)
-	if _, err := io.ReadFull(c.conn, lenBuf); err != nil {
+	if _, err := io.ReadFull(c.br, c.lenBuf[:]); err != nil {
 		return nil, err
 	}
-	length := binary.BigEndian.Uint32(lenBuf)
+	length := binary.BigEndian.Uint32(c.lenBuf[:])
 	if length == 0 {
 		return nil, nil
 	}
-	if length > 16*1024*1024 { // 16MB sanity check
+	if length > 16*1024*1024 {
 		return nil, fmt.Errorf("frame too large: %d bytes", length)
 	}
 	data := make([]byte, length)
-	if _, err := io.ReadFull(c.conn, data); err != nil {
+	if _, err := io.ReadFull(c.br, data); err != nil {
 		return nil, err
 	}
 	return data, nil

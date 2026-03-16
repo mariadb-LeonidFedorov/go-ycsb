@@ -160,7 +160,7 @@ func (r *BinaryTupleReader) StringValue(index int) string {
 	return string(r.data[r.valueBase+begin : r.valueBase+end])
 }
 
-// BytesValue reads raw bytes at the given index.
+// BytesValue reads raw bytes at the given index (copies data).
 func (r *BinaryTupleReader) BytesValue(index int) []byte {
 	begin, end := r.valueRange(index)
 	if begin == end {
@@ -169,6 +169,16 @@ func (r *BinaryTupleReader) BytesValue(index int) []byte {
 	result := make([]byte, end-begin)
 	copy(result, r.data[r.valueBase+begin:r.valueBase+end])
 	return result
+}
+
+// BytesValueNoCopy returns a direct slice into the underlying data (zero-copy).
+// The returned slice is only valid while the reader's data is alive.
+func (r *BinaryTupleReader) BytesValueNoCopy(index int) []byte {
+	begin, end := r.valueRange(index)
+	if begin == end {
+		return nil
+	}
+	return r.data[r.valueBase+begin : r.valueBase+end]
 }
 
 // valueRange returns [begin, end) offsets into the value area for the given element.

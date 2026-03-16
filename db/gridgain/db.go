@@ -17,7 +17,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/magiconair/properties"
@@ -37,64 +36,61 @@ const (
 	gridgainPoolDef  = 8
 )
 
-// connPool is a simple connection pool for Ignite 3 clients.
+// connPool is a channel-based lock-free connection pool for Ignite 3 clients.
 type connPool struct {
-	mu   sync.Mutex
-	conns []*ignite3.Client
-	ci   ignite3.ConnInfo
+	ch chan *ignite3.Client
+	ci ignite3.ConnInfo
 }
 
 func newConnPool(ci ignite3.ConnInfo, size int) (*connPool, error) {
-	pool := &connPool{ci: ci, conns: make([]*ignite3.Client, 0, size)}
+	pool := &connPool{ci: ci, ch: make(chan *ignite3.Client, size)}
 	for i := 0; i < size; i++ {
 		c, err := ignite3.Connect(ci)
 		if err != nil {
 			pool.closeAll()
 			return nil, fmt.Errorf("failed to create connection pool: %v", err)
 		}
-		pool.conns = append(pool.conns, c)
+		pool.ch <- c
 	}
 	return pool, nil
 }
 
 func (p *connPool) get() *ignite3.Client {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.conns) == 0 {
-		c, err := ignite3.Connect(p.ci)
-		if err != nil {
-			return nil
-		}
-		return c
-	}
-	c := p.conns[len(p.conns)-1]
-	p.conns = p.conns[:len(p.conns)-1]
-	return c
+	return <-p.ch
 }
 
 func (p *connPool) put(c *ignite3.Client) {
 	if c == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.conns = append(p.conns, c)
+	p.ch <- c
 }
 
 func (p *connPool) closeAll() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, c := range p.conns {
-		c.Close()
+	for {
+		select {
+		case c := <-p.ch:
+			c.Close()
+		default:
+			return
+		}
 	}
-	p.conns = nil
 }
 
 type gridgainDB struct {
-	pool      *connPool
-	tableID   int32
-	schema    *ignite3.Schema
+	pool       *connPool
+	tableID    int32
+	schema     *ignite3.Schema
 	fieldCount int
+	keyCols    int       // precomputed number of key columns
+	valCols    []valCol  // precomputed non-key columns for fast iteration
+}
+
+// valCol caches per-column info to avoid repeated string ops on hot path.
+type valCol struct {
+	name      string // original column name
+	upperName string // pre-uppercased
+	index     int
 }
 
 func (db *gridgainDB) Close() error {
@@ -107,6 +103,22 @@ func (db *gridgainDB) InitThread(ctx context.Context, _ int, _ int) context.Cont
 }
 
 func (db *gridgainDB) CleanupThread(_ context.Context) {
+}
+
+// precomputeColumns caches column metadata for hot-path operations.
+func precomputeColumns(schema *ignite3.Schema) (keyCols int, valCols []valCol) {
+	for _, col := range schema.Columns {
+		if col.IsKey {
+			keyCols++
+		} else {
+			valCols = append(valCols, valCol{
+				name:      col.Name,
+				upperName: strings.ToUpper(col.Name),
+				index:     col.Index,
+			})
+		}
+	}
+	return
 }
 
 // buildFullTuple builds a BinaryTuple for all columns (key + value fields).
@@ -129,18 +141,9 @@ func (db *gridgainDB) buildFullTuple(key string, values map[string][]byte) []byt
 
 // buildKeyTuple builds a BinaryTuple for key-only columns.
 func (db *gridgainDB) buildKeyTuple(key string) []byte {
-	// Count key columns
-	keyCols := 0
-	for _, col := range db.schema.Columns {
-		if col.IsKey {
-			keyCols++
-		}
-	}
-	builder := ignite3.NewBinaryTupleBuilder(keyCols)
-	for _, col := range db.schema.Columns {
-		if col.IsKey {
-			builder.AppendString(key)
-		}
+	builder := ignite3.NewBinaryTupleBuilder(db.keyCols)
+	for i := 0; i < db.keyCols; i++ {
+		builder.AppendString(key)
 	}
 	return builder.Build()
 }
@@ -148,22 +151,27 @@ func (db *gridgainDB) buildKeyTuple(key string) []byte {
 // parseTuple reads column values from a BinaryTuple response.
 func (db *gridgainDB) parseTuple(data []byte, fields []string) (map[string][]byte, error) {
 	reader := ignite3.NewBinaryTupleReader(data, len(db.schema.Columns))
-	result := make(map[string][]byte)
+	result := make(map[string][]byte, len(db.valCols))
 
-	wantAll := len(fields) == 0
-	wantSet := make(map[string]bool, len(fields))
-	for _, f := range fields {
-		wantSet[strings.ToUpper(f)] = true
-	}
-
-	for _, col := range db.schema.Columns {
-		if col.IsKey {
-			continue
+	if len(fields) == 0 {
+		// Fast path: read all value columns
+		for i := range db.valCols {
+			vc := &db.valCols[i]
+			if !reader.IsNull(vc.index) {
+				result[vc.name] = reader.BytesValueNoCopy(vc.index)
+			}
 		}
-		upperName := strings.ToUpper(col.Name)
-		if wantAll || wantSet[upperName] {
-			if !reader.IsNull(col.Index) {
-				result[col.Name] = []byte(reader.StringValue(col.Index))
+	} else {
+		// Selective read — avoid map by checking inline
+		for i := range db.valCols {
+			vc := &db.valCols[i]
+			for _, f := range fields {
+				if strings.EqualFold(f, vc.name) {
+					if !reader.IsNull(vc.index) {
+						result[vc.name] = reader.BytesValueNoCopy(vc.index)
+					}
+					break
+				}
 			}
 		}
 	}
@@ -279,9 +287,27 @@ func (c gridgainCreator) Create(p *properties.Properties) (ycsb.DB, error) {
 
 	tableID, err := firstConn.GetTableID(strings.ToUpper(tableName))
 	if err != nil {
-		pool.put(firstConn)
-		pool.closeAll()
-		return nil, fmt.Errorf("failed to get table %q (create it first via SQL): %v", tableName, err)
+		// Auto-create the table with YCSB schema
+		fieldCount := p.GetInt(prop.FieldCount, int(prop.FieldCountDefault))
+		ddl := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (YCSB_KEY VARCHAR PRIMARY KEY", strings.ToUpper(tableName))
+		for i := 0; i < fieldCount; i++ {
+			ddl += fmt.Sprintf(", FIELD%d VARCHAR", i)
+		}
+		ddl += ")"
+		fmt.Printf("GridGain: creating table with DDL: %s\n", ddl)
+		if sqlErr := firstConn.ExecSQL(ddl); sqlErr != nil {
+			pool.put(firstConn)
+			pool.closeAll()
+			return nil, fmt.Errorf("failed to create table %q: %v", tableName, sqlErr)
+		}
+		// Wait a moment for schema propagation, then retry
+		time.Sleep(2 * time.Second)
+		tableID, err = firstConn.GetTableID(strings.ToUpper(tableName))
+		if err != nil {
+			pool.put(firstConn)
+			pool.closeAll()
+			return nil, fmt.Errorf("failed to get table %q after creation: %v", tableName, err)
+		}
 	}
 
 	schema, err := firstConn.GetSchema(tableID)
@@ -306,11 +332,15 @@ func (c gridgainCreator) Create(p *properties.Properties) (ycsb.DB, error) {
 		fmt.Println("GridGain: dropdata requested — truncate table via SQL before running load")
 	}
 
+	keyCols, valCols := precomputeColumns(schema)
+
 	return &gridgainDB{
 		pool:       pool,
 		tableID:    tableID,
 		schema:     schema,
 		fieldCount: fieldCount,
+		keyCols:    keyCols,
+		valCols:    valCols,
 	}, nil
 }
 
